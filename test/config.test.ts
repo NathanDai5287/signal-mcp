@@ -1,0 +1,26 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { clampLimit, loadConfig } from '../src/config.js';
+import { escapeLike } from '../src/signal-db.js';
+
+test('clampLimit applies defaults and hard maximums', () => {
+  assert.equal(clampLimit(undefined, 25, 100), 25);
+  assert.equal(clampLimit(0, 25, 100), 1);
+  assert.equal(clampLimit(500, 25, 100), 100);
+});
+
+test('literal SQL search escapes LIKE metacharacters', () => {
+  assert.equal(escapeLike('100%_sure\\yes'), '100\\%\\_sure\\\\yes');
+});
+
+test('loadConfig honors explicit paths and sane caps', () => {
+  const config = loadConfig({
+    APPDATA: 'C:\\Users\\test\\AppData\\Roaming',
+    SIGNAL_MCP_DB: 'D:\\signal\\db.sqlite',
+    SIGNAL_MCP_MAX_MESSAGES: '12',
+    SIGNAL_MCP_MAX_CONVERSATIONS: 'invalid',
+  });
+  assert.equal(config.databasePath, 'D:\\signal\\db.sqlite');
+  assert.equal(config.maxMessages, 12);
+  assert.equal(config.maxConversations, 100);
+});

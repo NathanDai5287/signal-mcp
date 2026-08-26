@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.env
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.DS_Store
+
+# Never commit Signal or local secret material.
+config.json
+Local State
+signal-key.txt
+attachments.noindex/

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const HEX_KEY = /^[0-9a-f]{64}$/i;
 const DPAPI_MARKER = Buffer.from('DPAPI', 'latin1');
@@ -15,50 +16,80 @@ export function dpapiUnprotect(ciphertext: Buffer): Buffer {
   if (process.platform !== 'win32') {
     throw new Error('Automatic Signal key recovery is currently supported only on Windows');
   }
-  const encoded = ciphertext.toString('base64');
   const script = [
     'Add-Type -AssemblyName System.Security',
-    `$bytes = [Convert]::FromBase64String('${encoded}')`,
+    '$encoded = [Console]::In.ReadToEnd()',
+    '$bytes = [Convert]::FromBase64String($encoded)',
     '$plain = [Security.Cryptography.ProtectedData]::Unprotect($bytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)',
     '[Console]::Out.Write([Convert]::ToBase64String($plain))',
   ].join('; ');
-  const output = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-    encoding: 'utf8',
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const input = Buffer.from(ciphertext.toString('base64'), 'ascii');
+  const child = spawnSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+    input,
     timeout: 15_000,
     windowsHide: true,
+    maxBuffer: 16_384,
   });
-  return Buffer.from(output.trim(), 'base64');
+  input.fill(0);
+  try {
+    if (child.error || child.status !== 0 || !child.stdout?.length) {
+      throw new Error('Windows could not decrypt Signal key material');
+    }
+    return Buffer.from(child.stdout.toString('ascii').trim(), 'base64');
+  } finally {
+    child.stdout?.fill(0);
+    child.stderr?.fill(0);
+  }
 }
 
 export function recoverSignalKey(configPath: string, localStatePath: string): string {
-  const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { encryptedKey?: unknown };
+  let config: { encryptedKey?: unknown };
+  try {
+    config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { encryptedKey?: unknown };
+  } catch {
+    throw new Error('Signal configuration could not be read');
+  }
   if (typeof config.encryptedKey !== 'string') throw new Error('Signal config does not contain encryptedKey');
 
-  const state = JSON.parse(fs.readFileSync(localStatePath, 'utf8')) as {
-    os_crypt?: { encrypted_key?: unknown };
-    encrypted_key?: unknown;
-  };
+  let state: { os_crypt?: { encrypted_key?: unknown }; encrypted_key?: unknown };
+  try {
+    state = JSON.parse(fs.readFileSync(localStatePath, 'utf8')) as typeof state;
+  } catch {
+    throw new Error('Signal Local State could not be read');
+  }
   const encodedMasterKey = state.os_crypt?.encrypted_key ?? state.encrypted_key;
   if (typeof encodedMasterKey !== 'string') throw new Error('Signal Local State does not contain an OSCrypt key');
 
-  let protectedMasterKey = Buffer.from(encodedMasterKey, 'base64');
-  if (protectedMasterKey.subarray(0, DPAPI_MARKER.length).equals(DPAPI_MARKER)) {
-    protectedMasterKey = protectedMasterKey.subarray(DPAPI_MARKER.length);
-  }
-  const masterKey = dpapiUnprotect(protectedMasterKey);
-  if (masterKey.length !== 32) throw new Error('Recovered OSCrypt master key has an unexpected length');
-
+  const protectedBlob = Buffer.from(encodedMasterKey, 'base64');
+  const protectedMasterKey = protectedBlob.subarray(0, DPAPI_MARKER.length).equals(DPAPI_MARKER)
+    ? protectedBlob.subarray(DPAPI_MARKER.length)
+    : protectedBlob;
+  let masterKey: Buffer | undefined;
   const encrypted = Buffer.from(config.encryptedKey, 'hex');
-  if (encrypted.length <= 31) throw new Error('Signal encryptedKey is malformed');
-  const version = encrypted.subarray(0, 3).toString('latin1');
-  if (version !== 'v10' && version !== 'v11') throw new Error(`Unsupported Signal encryptedKey version: ${version}`);
+  let plaintext: Buffer | undefined;
+  try {
+    masterKey = dpapiUnprotect(protectedMasterKey);
+    if (masterKey.length !== 32) throw new Error('Recovered OSCrypt master key has an unexpected length');
 
-  const nonce = encrypted.subarray(3, 15);
-  const tag = encrypted.subarray(-16);
-  const ciphertext = encrypted.subarray(15, -16);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, nonce);
-  decipher.setAuthTag(tag);
-  return validateKey(Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8'));
+    if (encrypted.length <= 31) throw new Error('Signal encryptedKey is malformed');
+    const version = encrypted.subarray(0, 3).toString('latin1');
+    if (version !== 'v10' && version !== 'v11') throw new Error(`Unsupported Signal encryptedKey version: ${version}`);
+
+    const nonce = encrypted.subarray(3, 15);
+    const tag = encrypted.subarray(-16);
+    const ciphertext = encrypted.subarray(15, -16);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', masterKey, nonce);
+    decipher.setAuthTag(tag);
+    plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    return validateKey(plaintext.toString('utf8'));
+  } finally {
+    masterKey?.fill(0);
+    plaintext?.fill(0);
+    encrypted.fill(0);
+    protectedBlob.fill(0);
+  }
 }
 
 export function resolveSignalKey(explicitKey: string | undefined, configPath: string, localStatePath: string): string {

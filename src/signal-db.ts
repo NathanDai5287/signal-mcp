@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import Database from '@signalapp/sqlcipher';
 import type { SignalConfig } from './config.js';
 import { resolveSignalKey } from './signal-key.js';
-import type { Attachment, Conversation, Message, MessageQuery, SignalReader } from './types.js';
+import type { Attachment, Conversation, Message, MessagePage, MessageQuery, SignalReader } from './types.js';
 
 type Row = Record<string, string | number | Uint8Array<ArrayBuffer> | null>;
 
@@ -34,6 +34,7 @@ export class SignalDatabase implements SignalReader {
       this.#db.pragma(`key = "x'${key}'"`);
       this.#db.pragma('cipher_compatibility = 4');
       this.#db.pragma('busy_timeout = 5000');
+      this.#db.pragma('wal_autocheckpoint = 0');
       this.#db.pragma('trusted_schema = OFF');
       this.#db.pragma('query_only = ON');
       this.#db.prepare('SELECT count(*) AS count FROM sqlite_master').get();
@@ -53,7 +54,7 @@ export class SignalDatabase implements SignalReader {
     const clauses: string[] = ["c.type IN ('private', 'group')"];
     const params: Array<string | number> = [];
     if (query) {
-      clauses.push("COALESCE(NULLIF(c.name, ''), NULLIF(c.profileFullName, ''), NULLIF(c.profileName, ''), c.e164, '') LIKE ? ESCAPE '\\'");
+      clauses.push("COALESCE(NULLIF(c.name, ''), NULLIF(c.profileFullName, ''), NULLIF(c.profileName, ''), '') LIKE ? ESCAPE '\\'");
       params.push(`%${escapeLike(query)}%`);
     }
     if (kind === 'direct') clauses.push("c.type = 'private'");
@@ -61,12 +62,12 @@ export class SignalDatabase implements SignalReader {
     params.push(limit);
     const rows = this.#db.prepare(`
       SELECT c.id, COALESCE(NULLIF(c.name, ''), NULLIF(c.profileFullName, ''),
-             NULLIF(c.profileName, ''), c.e164, 'Unnamed conversation') AS displayName,
-             c.type, c.serviceId, c.groupId, c.members,
-             (SELECT MAX(m.sent_at) FROM messages m WHERE m.conversationId = c.id) AS lastActivityAt
+             NULLIF(c.profileName, ''), 'Unnamed conversation') AS displayName,
+             c.type, c.members,
+             (SELECT MAX(COALESCE(m.received_at, m.sent_at)) FROM messages m WHERE m.conversationId = c.id) AS lastActivityAt
         FROM conversations c
        WHERE ${clauses.join(' AND ')}
-       ORDER BY lastActivityAt DESC, displayName COLLATE NOCASE ASC
+       ORDER BY lastActivityAt DESC, displayName COLLATE NOCASE ASC, c.id ASC
        LIMIT ?`).all<Row>(params);
     return rows.map((row) => this.#conversation(row));
   }
@@ -74,15 +75,23 @@ export class SignalDatabase implements SignalReader {
   getConversation(id: string): Conversation | null {
     const row = this.#db.prepare(`
       SELECT c.id, COALESCE(NULLIF(c.name, ''), NULLIF(c.profileFullName, ''),
-             NULLIF(c.profileName, ''), c.e164, 'Unnamed conversation') AS displayName,
-             c.type, c.serviceId, c.groupId, c.members,
-             (SELECT MAX(m.sent_at) FROM messages m WHERE m.conversationId = c.id) AS lastActivityAt
+             NULLIF(c.profileName, ''), 'Unnamed conversation') AS displayName,
+             c.type, c.members,
+             (SELECT MAX(COALESCE(m.received_at, m.sent_at)) FROM messages m WHERE m.conversationId = c.id) AS lastActivityAt
         FROM conversations c WHERE c.id = ? AND c.type IN ('private', 'group') LIMIT 1`).get<Row>([id]);
     return row ? this.#conversation(row) : null;
   }
 
-  getMessages(options: MessageQuery): Message[] {
-    const clauses = ["m.type IN ('incoming', 'outgoing')", '(m.body IS NOT NULL OR m.hasAttachments = 1)'];
+  getMessages(options: MessageQuery): MessagePage {
+    const sortAt = 'COALESCE(m.received_at, m.sent_at)';
+    const clauses = [
+      "m.type IN ('incoming', 'outgoing')",
+      `(m.body IS NOT NULL OR m.hasAttachments = 1 OR EXISTS (
+        SELECT 1 FROM message_attachments ma
+         WHERE ma.messageId = m.id AND ma.editHistoryIndex = -1
+           AND ma.attachmentType IN ('attachment', 'sticker')
+      ))`,
+    ];
     const params: Array<string | number> = [];
     if (options.conversationId) {
       clauses.push('m.conversationId = ?');
@@ -93,25 +102,35 @@ export class SignalDatabase implements SignalReader {
       params.push(`%${escapeLike(options.query)}%`);
     }
     if (options.before !== undefined) {
-      clauses.push('m.sent_at < ?');
+      clauses.push(`${sortAt} < ?`);
       params.push(options.before);
     }
     if (options.after !== undefined) {
-      clauses.push('m.sent_at > ?');
+      clauses.push(`${sortAt} > ?`);
       params.push(options.after);
     }
-    params.push(options.limit);
+    if (options.cursor) {
+      const operator = options.direction === 'older' ? '<' : '>';
+      clauses.push(`(${sortAt} ${operator} ? OR (${sortAt} = ? AND m.rowid ${operator} ?))`);
+      params.push(options.cursor.receivedAt, options.cursor.receivedAt, options.cursor.rowId);
+    }
+    params.push(options.limit + 1);
+    const order = options.direction === 'older' ? 'DESC' : 'ASC';
     const rows = this.#db.prepare(`
       SELECT m.rowid AS rowId, m.id, m.conversationId, m.sent_at AS sentAt,
              m.received_at AS receivedAt, m.type, m.sourceServiceId, m.body,
              json_extract(m.json, '$.quote.text') AS quoteText,
-             json_extract(m.json, '$.quote.authorAci') AS quoteAuthor
+             COALESCE(json_extract(m.json, '$.quote.authorAci'),
+                      json_extract(m.json, '$.quote.authorUuid'),
+                      json_extract(m.json, '$.quote.author')) AS quoteAuthor
         FROM messages m
        WHERE ${clauses.join(' AND ')}
-       ORDER BY m.sent_at DESC, m.rowid DESC
+       ORDER BY ${sortAt} ${order}, m.rowid ${order}
        LIMIT ?`).all<Row>(params);
-    rows.reverse();
-    return this.#hydrateMessages(rows);
+    const hasMore = rows.length > options.limit;
+    const pageRows = rows.slice(0, options.limit);
+    if (options.direction === 'older') pageRows.reverse();
+    return { messages: this.#hydrateMessages(pageRows), hasMore };
   }
 
   getMessage(conversationId: string, messageId: string): Message | null {
@@ -119,7 +138,9 @@ export class SignalDatabase implements SignalReader {
       SELECT m.rowid AS rowId, m.id, m.conversationId, m.sent_at AS sentAt,
              m.received_at AS receivedAt, m.type, m.sourceServiceId, m.body,
              json_extract(m.json, '$.quote.text') AS quoteText,
-             json_extract(m.json, '$.quote.authorAci') AS quoteAuthor
+             COALESCE(json_extract(m.json, '$.quote.authorAci'),
+                      json_extract(m.json, '$.quote.authorUuid'),
+                      json_extract(m.json, '$.quote.author')) AS quoteAuthor
         FROM messages m
        WHERE m.conversationId = ? AND m.id = ? AND m.type IN ('incoming', 'outgoing')
        LIMIT 1`).get<Row>([conversationId, messageId]);
@@ -129,11 +150,9 @@ export class SignalDatabase implements SignalReader {
   #conversation(row: Row): Conversation {
     return {
       id: text(row.id) ?? '',
-      name: text(row.displayName) ?? 'Unnamed conversation',
+      name: truncate(text(row.displayName), 500) ?? 'Unnamed conversation',
       type: text(row.type) ?? 'unknown',
-      serviceId: text(row.serviceId),
-      groupId: text(row.groupId),
-      memberCount: memberCount(text(row.members)),
+      approximateMemberCount: memberCount(text(row.members)),
       lastActivityAt: number(row.lastActivityAt),
     };
   }
@@ -163,7 +182,7 @@ export class SignalDatabase implements SignalReader {
         direction,
         sender: {
           serviceId: senderId,
-          name: direction === 'outgoing' ? 'Me' : (senderId && names.get(senderId)) || 'Unknown sender',
+          name: truncate(direction === 'outgoing' ? 'Me' : (senderId && names.get(senderId)) || 'Unknown sender', 500)!,
         },
         body: truncate(text(row.body), 20_000),
         quote: quoteAuthor || quoteText ? {
@@ -181,7 +200,7 @@ export class SignalDatabase implements SignalReader {
     const placeholders = serviceIds.map(() => '?').join(',');
     const rows = this.#db.prepare(`
       SELECT serviceId, COALESCE(NULLIF(name, ''), NULLIF(profileFullName, ''),
-             NULLIF(profileName, ''), e164) AS displayName
+             NULLIF(profileName, '')) AS displayName
         FROM conversations WHERE type = 'private' AND serviceId IN (${placeholders})`).all<Row>(serviceIds);
     return new Map(rows.flatMap((row) => {
       const id = text(row.serviceId);
@@ -197,18 +216,21 @@ export class SignalDatabase implements SignalReader {
     const rows = this.#db.prepare(`
       SELECT messageId, contentType, fileName, size, duration, isViewOnce, path
         FROM message_attachments
-       WHERE messageId IN (${placeholders}) AND attachmentType IN ('attachment', 'sticker')
+       WHERE messageId IN (${placeholders}) AND editHistoryIndex = -1
+         AND attachmentType IN ('attachment', 'sticker')
        ORDER BY messageId, orderInMessage`).all<Row>(messageIds);
     for (const row of rows) {
       const messageId = text(row.messageId);
       if (!messageId) continue;
       const list = result.get(messageId) ?? [];
-      list.push({
-        contentType: text(row.contentType),
-        fileName: text(row.fileName),
+      if (list.length >= 25) continue;
+      const isViewOnce = number(row.isViewOnce) === 1;
+      list.push(isViewOnce ? { isViewOnce: true } : {
+        contentType: truncate(text(row.contentType), 200),
+        fileName: truncate(text(row.fileName), 500),
         size: number(row.size),
         duration: number(row.duration),
-        isViewOnce: number(row.isViewOnce) === 1,
+        isViewOnce: false,
         downloaded: Boolean(text(row.path)),
       });
       result.set(messageId, list);

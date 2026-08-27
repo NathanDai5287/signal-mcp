@@ -24,3 +24,12 @@ test('loadConfig honors explicit paths and sane caps', () => {
   assert.equal(config.maxMessages, 12);
   assert.equal(config.maxConversations, 100);
 });
+
+test('environment caps cannot exceed absolute safety ceilings', () => {
+  const config = loadConfig({
+    SIGNAL_MCP_MAX_MESSAGES: '999999',
+    SIGNAL_MCP_MAX_CONVERSATIONS: '999999',
+  });
+  assert.equal(config.maxMessages, 200);
+  assert.equal(config.maxConversations, 100);
+});

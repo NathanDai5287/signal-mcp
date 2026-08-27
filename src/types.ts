@@ -2,19 +2,17 @@ export type Conversation = {
   id: string;
   name: string;
   type: string;
-  serviceId: string | null;
-  groupId: string | null;
-  memberCount: number | null;
+  approximateMemberCount: number | null;
   lastActivityAt: number | null;
 };
 
 export type Attachment = {
-  contentType: string | null;
-  fileName: string | null;
-  size: number | null;
-  duration: number | null;
   isViewOnce: boolean;
-  downloaded: boolean;
+  contentType?: string | null;
+  fileName?: string | null;
+  size?: number | null;
+  duration?: number | null;
+  downloaded?: boolean;
 };
 
 export type Message = {
@@ -35,13 +33,18 @@ export type MessageQuery = {
   query?: string;
   before?: number;
   after?: number;
+  cursor?: MessageCursor;
+  direction: 'older' | 'newer';
   limit: number;
 };
+
+export type MessageCursor = { receivedAt: number; rowId: number };
+export type MessagePage = { messages: Message[]; hasMore: boolean };
 
 export interface SignalReader {
   listConversations(query: string | undefined, kind: 'all' | 'direct' | 'group', limit: number): Conversation[];
   getConversation(id: string): Conversation | null;
-  getMessages(query: MessageQuery): Message[];
+  getMessages(query: MessageQuery): MessagePage;
   getMessage(conversationId: string, messageId: string): Message | null;
   close(): void;
 }

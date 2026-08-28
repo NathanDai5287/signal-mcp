@@ -51,13 +51,30 @@ test('MCP tools list conversations and clamp retrieval limits', async () => {
   assert.equal(reader.lastQuery?.direction, 'older');
   const content = response.content[0];
   assert.equal(content.type, 'text');
-  if (content.type === 'text') assert.match(content.text, /hello world/);
+  if (content.type === 'text') {
+    assert.deepEqual(JSON.parse(content.text), {
+      conversation: {
+        id: conversation.id,
+        name: conversation.name,
+        type: conversation.type,
+        lastActivityAt: conversation.lastActivityAt,
+      },
+      messages: [{
+        id: message.id,
+        sentAt: message.sentAt,
+        direction: message.direction,
+        sender: message.sender,
+        body: message.body,
+      }],
+      hasMore: false,
+    });
+  }
 
   await client.close();
   await server.close();
 });
 
-test('not-found and search responses have stable pagination fields', async () => {
+test('not-found and search responses use compact contextual fields', async () => {
   const reader = new FakeReader();
   const server = createServer(reader, { maxMessages: 10, maxConversations: 5 });
   const client = new Client({ name: 'test-client', version: '1.0.0' });
@@ -70,17 +87,120 @@ test('not-found and search responses have stable pagination fields', async () =>
   const missingContent = missing.content[0];
   assert.equal(missingContent.type, 'text');
   if (missingContent.type === 'text') {
-    assert.deepEqual(JSON.parse(missingContent.text), {
-      conversation: null, messages: [], count: 0, hasMore: false, sizeTruncated: false, nextCursor: null,
-    });
+    assert.deepEqual(JSON.parse(missingContent.text), { messages: [], hasMore: false });
   }
 
-  await client.callTool({
+  const globalSearch = await client.callTool({
     name: 'signal_search_messages',
     arguments: { query: 'hello', direction: 'newer', after: 1 },
   });
   assert.equal(reader.lastQuery?.query, 'hello');
   assert.equal(reader.lastQuery?.direction, 'newer');
+  const globalContent = globalSearch.content[0];
+  assert.equal(globalContent.type, 'text');
+  if (globalContent.type === 'text') {
+    const parsed = JSON.parse(globalContent.text);
+    assert.equal(parsed.messages[0].conversationId, conversation.id);
+    assert.equal('rowId' in parsed.messages[0], false);
+    assert.equal('attachments' in parsed.messages[0], false);
+    assert.equal('quote' in parsed.messages[0], false);
+  }
+
+  const scopedSearch = await client.callTool({
+    name: 'signal_search_messages',
+    arguments: { query: 'hello', conversation_id: conversation.id },
+  });
+  const scopedContent = scopedSearch.content[0];
+  assert.equal(scopedContent.type, 'text');
+  if (scopedContent.type === 'text') {
+    const parsed = JSON.parse(scopedContent.text);
+    assert.equal('conversationId' in parsed.messages[0], false);
+  }
+
+  await client.close();
+  await server.close();
+});
+
+test('pagination emits compact cursors and accepts legacy cursors', async () => {
+  const reader = new FakeReader();
+  reader.getMessages = (query: MessageQuery) => {
+    reader.lastQuery = query;
+    return { messages: [message], hasMore: true };
+  };
+  const server = createServer(reader, { maxMessages: 10, maxConversations: 5 });
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const response = await client.callTool({
+    name: 'signal_get_messages', arguments: { conversation_id: conversation.id },
+  });
+  const content = response.content[0];
+  assert.equal(content.type, 'text');
+  if (content.type === 'text') {
+    const parsed = JSON.parse(content.text);
+    const decoded = JSON.parse(Buffer.from(parsed.nextCursor, 'base64url').toString('utf8'));
+    assert.deepEqual(decoded, [message.sentAt, message.rowId]);
+  }
+
+  const legacyCursor = Buffer.from(JSON.stringify({
+    receivedAt: message.sentAt,
+    rowId: message.rowId,
+  })).toString('base64url');
+  await client.callTool({
+    name: 'signal_get_messages',
+    arguments: { conversation_id: conversation.id, cursor: legacyCursor },
+  });
+  assert.deepEqual(reader.lastQuery?.cursor, { receivedAt: message.sentAt, rowId: message.rowId });
+
+  await client.close();
+  await server.close();
+});
+
+test('single-message results omit null, empty, false, and internal metadata', async () => {
+  const reader = new FakeReader();
+  reader.getMessage = () => ({
+    ...message,
+    receivedAt: message.sentAt + 1,
+    sender: { serviceId: null, name: 'Unknown sender' },
+    body: null,
+    quote: { authorServiceId: null, authorName: 'Quoted person', text: null },
+    attachments: [
+      {
+        isViewOnce: false,
+        contentType: null,
+        fileName: 'note.txt',
+        size: null,
+        duration: 0,
+        downloaded: false,
+      },
+      { isViewOnce: true },
+    ],
+  });
+  const server = createServer(reader, { maxMessages: 10, maxConversations: 5 });
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const response = await client.callTool({
+    name: 'signal_get_message',
+    arguments: { conversation_id: conversation.id, message_id: message.id },
+  });
+  const content = response.content[0];
+  assert.equal(content.type, 'text');
+  if (content.type === 'text') {
+    assert.deepEqual(JSON.parse(content.text), {
+      message: {
+        id: message.id,
+        sentAt: message.sentAt,
+        receivedAt: message.sentAt + 1,
+        direction: message.direction,
+        sender: { name: 'Unknown sender' },
+        quote: { authorName: 'Quoted person' },
+        attachments: [{ fileName: 'note.txt', duration: 0 }, { isViewOnce: true }],
+      },
+    });
+  }
 
   await client.close();
   await server.close();

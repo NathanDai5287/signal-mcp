@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod/v4';
 import { clampLimit, type SignalConfig } from './config.js';
 import type { SignalReader } from './types.js';
-import type { Message, MessageCursor } from './types.js';
+import type { Attachment, Conversation, Message, MessageCursor } from './types.js';
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:+/=-]+$/, 'invalid Signal identifier');
 const timestamp = z.number().int().nonnegative();
@@ -29,20 +29,69 @@ function failure() {
   };
 }
 
+function compactConversation(conversation: Conversation) {
+  return {
+    id: conversation.id,
+    name: conversation.name,
+    type: conversation.type,
+    approximateMemberCount: conversation.approximateMemberCount ?? undefined,
+    lastActivityAt: conversation.lastActivityAt ?? undefined,
+  };
+}
+
+function compactAttachment(attachment: Attachment) {
+  if (attachment.isViewOnce) return { isViewOnce: true };
+  return {
+    contentType: attachment.contentType ?? undefined,
+    fileName: attachment.fileName ?? undefined,
+    size: attachment.size ?? undefined,
+    duration: attachment.duration ?? undefined,
+    downloaded: attachment.downloaded || undefined,
+  };
+}
+
+function compactMessage(message: Message, includeConversationId: boolean) {
+  const quote = message.quote ? {
+    authorServiceId: message.quote.authorServiceId ?? undefined,
+    authorName: message.quote.authorName ?? undefined,
+    text: message.quote.text ?? undefined,
+  } : undefined;
+  return {
+    id: message.id,
+    conversationId: includeConversationId ? message.conversationId : undefined,
+    sentAt: message.sentAt,
+    receivedAt: message.receivedAt ?? undefined,
+    direction: message.direction,
+    sender: {
+      serviceId: message.sender.serviceId ?? undefined,
+      name: message.sender.name,
+    },
+    body: message.body ?? undefined,
+    quote,
+    attachments: message.attachments.length
+      ? message.attachments.map(compactAttachment)
+      : undefined,
+  };
+}
+
 function encodeCursor(message: Message): string {
-  const cursor: MessageCursor = { receivedAt: message.receivedAt ?? message.sentAt, rowId: message.rowId };
+  const cursor = [message.receivedAt ?? message.sentAt, message.rowId];
   return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
 }
 
 function decodeCursor(value: string | undefined): MessageCursor | undefined {
   if (!value) return undefined;
   try {
-    const parsed = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as Partial<MessageCursor>;
-    if (!Number.isSafeInteger(parsed.receivedAt) || parsed.receivedAt! < 0 ||
-        !Number.isSafeInteger(parsed.rowId) || parsed.rowId! < 0) {
+    const decoded = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) as
+      | [unknown, unknown]
+      | Partial<MessageCursor>;
+    const receivedAt = Array.isArray(decoded) ? decoded[0] : decoded.receivedAt;
+    const rowId = Array.isArray(decoded) ? decoded[1] : decoded.rowId;
+    if (!Number.isSafeInteger(receivedAt) || Number(receivedAt) < 0 ||
+        !Number.isSafeInteger(rowId) || Number(rowId) < 0) {
       throw new Error('invalid cursor');
     }
-    return { receivedAt: parsed.receivedAt!, rowId: parsed.rowId! };
+    return { receivedAt: Number(receivedAt), rowId: Number(rowId) };
   } catch {
     throw new Error('invalid cursor');
   }
@@ -52,12 +101,20 @@ function boundedMessages(
   messages: Message[],
   direction: 'older' | 'newer',
   envelope: Record<string, unknown>,
+  includeConversationId: boolean,
 ): { messages: Message[]; sizeTruncated: boolean } {
   const kept: Message[] = [];
   const ordered = direction === 'older' ? [...messages].reverse() : messages;
   for (const message of ordered) {
     const candidate = direction === 'older' ? [message, ...kept] : [...kept, message];
-    const payload = { ...envelope, messages: candidate };
+    const boundary = direction === 'older' ? candidate[0] : candidate.at(-1);
+    const payload = {
+      ...envelope,
+      messages: candidate.map((item) => compactMessage(item, includeConversationId)),
+      hasMore: true,
+      sizeTruncated: true,
+      nextCursor: boundary ? encodeCursor(boundary) : undefined,
+    };
     if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_TOOL_RESULT_BYTES) break;
     if (direction === 'older') kept.unshift(message);
     else kept.push(message);
@@ -98,7 +155,7 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
           kind,
           clampLimit(limit, 25, config.maxConversations),
         );
-        return result({ conversations, count: conversations.length });
+        return result({ conversations: conversations.map(compactConversation) });
       } catch {
         return failure();
       }
@@ -125,9 +182,7 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     async ({ conversation_id, before, after, cursor, direction, limit }) => {
       try {
         const conversation = reader.getConversation(conversation_id);
-        if (!conversation) return result({
-          conversation: null, messages: [], count: 0, hasMore: false, sizeTruncated: false, nextCursor: null,
-        });
+        if (!conversation) return result({ messages: [], hasMore: false });
         const page = reader.getMessages({
           conversationId: conversation_id,
           before,
@@ -136,16 +191,17 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
           direction,
           limit: clampLimit(limit, 50, config.maxMessages),
         });
-        const envelope = { conversation, count: 0, hasMore: page.hasMore, sizeTruncated: false, nextCursor: null };
-        const { messages, sizeTruncated } = boundedMessages(page.messages, direction, envelope);
+        const compactedConversation = compactConversation(conversation);
+        const envelope = { conversation: compactedConversation, hasMore: page.hasMore };
+        const { messages, sizeTruncated } = boundedMessages(page.messages, direction, envelope, false);
         const boundary = direction === 'older' ? messages[0] : messages.at(-1);
+        const hasMore = page.hasMore || sizeTruncated;
         return result({
-          conversation,
-          messages,
-          count: messages.length,
-          hasMore: page.hasMore || sizeTruncated,
-          sizeTruncated,
-          nextCursor: boundary ? encodeCursor(boundary) : null,
+          conversation: compactedConversation,
+          messages: messages.map((message) => compactMessage(message, false)),
+          hasMore,
+          sizeTruncated: sizeTruncated || undefined,
+          nextCursor: hasMore && boundary ? encodeCursor(boundary) : undefined,
         });
       } catch {
         return failure();
@@ -174,7 +230,7 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     async ({ query, conversation_id, before, after, cursor, direction, limit }) => {
       try {
         if (conversation_id && !reader.getConversation(conversation_id)) {
-          return result({ messages: [], count: 0, hasMore: false, sizeTruncated: false, nextCursor: null });
+          return result({ messages: [], hasMore: false });
         }
         const page = reader.getMessages({
           conversationId: conversation_id,
@@ -185,15 +241,21 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
           direction,
           limit: clampLimit(limit, 50, config.maxMessages),
         });
-        const envelope = { count: 0, hasMore: page.hasMore, sizeTruncated: false, nextCursor: null };
-        const { messages, sizeTruncated } = boundedMessages(page.messages, direction, envelope);
+        const includeConversationId = conversation_id === undefined;
+        const envelope = { hasMore: page.hasMore };
+        const { messages, sizeTruncated } = boundedMessages(
+          page.messages,
+          direction,
+          envelope,
+          includeConversationId,
+        );
         const boundary = direction === 'older' ? messages[0] : messages.at(-1);
+        const hasMore = page.hasMore || sizeTruncated;
         return result({
-          messages,
-          count: messages.length,
-          hasMore: page.hasMore || sizeTruncated,
-          sizeTruncated,
-          nextCursor: boundary ? encodeCursor(boundary) : null,
+          messages: messages.map((message) => compactMessage(message, includeConversationId)),
+          hasMore,
+          sizeTruncated: sizeTruncated || undefined,
+          nextCursor: hasMore && boundary ? encodeCursor(boundary) : undefined,
         });
       } catch {
         return failure();
@@ -214,7 +276,8 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     },
     async ({ conversation_id, message_id }) => {
       try {
-        return result({ message: reader.getMessage(conversation_id, message_id) });
+        const message = reader.getMessage(conversation_id, message_id);
+        return result({ message: message ? compactMessage(message, false) : null });
       } catch {
         return failure();
       }

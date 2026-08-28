@@ -106,13 +106,15 @@ Message results can contain:
 - denormalized quoted-reply text
 - attachment metadata and local-download availability
 
+Tool responses use compact JSON. Fields whose value would be `null`, empty, or a default are omitted when their absence is unambiguous. Message `rowId` values are internal and never returned. Conversation-scoped tools omit each message's redundant `conversationId`; global search results retain it so matches can be attributed to a conversation.
+
 This milestone does not decrypt or return attachment bytes, create a durable archive, perform semantic search, or send messages. Disappearing messages that Signal has already deleted cannot be recovered.
 
 View-once attachment details are intentionally reduced to `{ "isViewOnce": true }`. Filenames, media types, sizes, and download state are not returned for them.
 
 ## Pagination and ordering
 
-Message tools return chronological rows plus `hasMore`, `sizeTruncated`, and an opaque `nextCursor`. Pass `nextCursor` back as `cursor` with the same `direction`:
+Message tools return chronological rows plus `hasMore`. When applicable, they also return `sizeTruncated: true` and an opaque `nextCursor`; absent values mean the result was not size-truncated and there is no next cursor. Pass `nextCursor` back as `cursor` with the same `direction`:
 
 - `direction: "older"` starts at the newest matching page and walks backward.
 - `direction: "newer"` starts at the oldest row after the supplied time bound and walks forward.

@@ -2,16 +2,18 @@
 set -euo pipefail
 
 if [[ ${EUID} -ne 0 ]]; then
-  echo "Run this script with sudo: sudo bash deploy/minmus-sudo-setup.sh <hostname> [static|oidc]" >&2
+  echo "Run this script with sudo: sudo bash deploy/minmus-sudo-setup.sh <hostname> [static|oidc] [keep|rotate]" >&2
   exit 1
 fi
 
 HOSTNAME=${1:-}
 AUTH_MODE=${2:-static}
+TOKEN_ACTION=${3:-keep}
 APP_USER=natha
 APP_HOME=/home/natha
 APP_DIR=${SIGNAL_MCP_APP_DIR:-/home/natha/Programming/signal-mcp}
 ENV_FILE=/etc/signal-mcp.env
+CLIENT_TOKEN_FILE=${APP_HOME}/.config/signal-mcp/client-token
 SERVICE_FILE=/etc/systemd/system/signal-mcp.service
 CLOUDFLARED_CONFIG=/etc/cloudflared/config.yml
 PORT=8788
@@ -22,6 +24,10 @@ if [[ ! "${HOSTNAME}" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9]$ ]]; then
 fi
 if [[ "${AUTH_MODE}" != static && "${AUTH_MODE}" != oidc ]]; then
   echo "Authentication mode must be static or oidc." >&2
+  exit 1
+fi
+if [[ "${TOKEN_ACTION}" != keep && "${TOKEN_ACTION}" != rotate ]]; then
+  echo "Token action must be keep or rotate." >&2
   exit 1
 fi
 if [[ ! -f "${APP_DIR}/dist/src/index.js" ]]; then
@@ -42,7 +48,8 @@ done
 umask 077
 ENV_TMP=$(mktemp)
 ROUTE_TMP=$(mktemp)
-trap 'rm -f "${ENV_TMP}" "${ROUTE_TMP}"' EXIT
+TOKEN_TMP=$(mktemp)
+trap 'rm -f "${ENV_TMP}" "${ROUTE_TMP}" "${TOKEN_TMP}"' EXIT
 
 {
   echo 'SIGNAL_MCP_TRANSPORT="http"'
@@ -61,10 +68,14 @@ if [[ "${AUTH_MODE}" == static ]]; then
   if [[ -f "${ENV_FILE}" ]]; then
     EXISTING_TOKEN=$(sed -n 's/^SIGNAL_MCP_BEARER_TOKEN="\([A-Za-z0-9._~-]*\)"$/\1/p' "${ENV_FILE}" | head -1)
   fi
-  read -r -s -p 'Bearer token (leave blank to reuse the current token or generate one): ' STATIC_TOKEN
-  echo
-  if [[ -z "${STATIC_TOKEN}" ]]; then
-    STATIC_TOKEN=${EXISTING_TOKEN:-$(openssl rand -hex 32)}
+  if [[ "${TOKEN_ACTION}" == rotate ]]; then
+    STATIC_TOKEN=$(openssl rand -hex 32)
+  else
+    read -r -s -p 'Bearer token (leave blank to reuse the current token or generate one): ' STATIC_TOKEN
+    echo
+    if [[ -z "${STATIC_TOKEN}" ]]; then
+      STATIC_TOKEN=${EXISTING_TOKEN:-$(openssl rand -hex 32)}
+    fi
   fi
   if [[ ! "${STATIC_TOKEN}" =~ ^[A-Za-z0-9._~-]{32,}$ ]]; then
     echo "Bearer token must contain at least 32 URL-safe characters." >&2
@@ -86,6 +97,11 @@ SETUP_TIMESTAMP=$(date +%Y%m%d%H%M%S)
 [[ -f "${ENV_FILE}" ]] && cp -a "${ENV_FILE}" "${ENV_FILE}.backup.${SETUP_TIMESTAMP}"
 [[ -f "${SERVICE_FILE}" ]] && cp -a "${SERVICE_FILE}" "${SERVICE_FILE}.backup.${SETUP_TIMESTAMP}"
 install -o root -g root -m 600 "${ENV_TMP}" "${ENV_FILE}"
+if [[ "${AUTH_MODE}" == static ]]; then
+  printf '%s\n' "${STATIC_TOKEN}" > "${TOKEN_TMP}"
+  install -d -o "${APP_USER}" -g "${APP_USER}" -m 700 "$(dirname "${CLIENT_TOKEN_FILE}")"
+  install -o "${APP_USER}" -g "${APP_USER}" -m 600 "${TOKEN_TMP}" "${CLIENT_TOKEN_FILE}"
+fi
 
 cat > "${SERVICE_FILE}" <<EOF
 [Unit]
@@ -179,8 +195,7 @@ fi
 
 echo "Signal MCP is running locally and Cloudflare ingress is configured for https://${HOSTNAME}/mcp"
 if [[ "${AUTH_MODE}" == static ]]; then
-  echo "Bearer token (store it now; it is also root-only in ${ENV_FILE}):"
-  echo "${STATIC_TOKEN}"
+  echo "Bearer token stored with mode 600 at ${CLIENT_TOKEN_FILE}; it is not printed by this script."
 else
   echo "OIDC resource-server mode is enabled. Confirm the issuer permits the ChatGPT and Claude callback/client configuration."
 fi

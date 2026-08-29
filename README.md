@@ -73,6 +73,8 @@ Minmus deployment is prepared by copying/building the repository as `natha`, the
 
 ```bash
 sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com static
+# Rotate a disclosed static token without printing the replacement:
+sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com static rotate
 # Or, after configuring a compatible OAuth issuer:
 sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com oidc
 ```

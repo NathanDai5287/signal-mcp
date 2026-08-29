@@ -69,17 +69,7 @@ Set `SIGNAL_MCP_TRANSPORT=http`, an HTTPS `SIGNAL_MCP_PUBLIC_URL` ending in `/mc
 - `static` validates a fixed Bearer token. It works with Claude Code and API integrations that can supply an Authorization header.
 - `oidc` validates issuer-signed JWT access tokens and publishes MCP protected-resource metadata. Use it for normal ChatGPT and hosted Claude account linking. The issuer must expose OAuth or OpenID Connect discovery metadata, a JWKS URI, authorization-code flow with S256 PKCE, and a client-registration mechanism accepted by the target host.
 
-Minmus deployment is prepared by copying/building the repository as `natha`, then running the single privileged setup script:
-
-```bash
-sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com static
-# Rotate a disclosed static token without printing the replacement:
-sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com static rotate
-# Or, after configuring a compatible OAuth issuer:
-sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com oidc
-```
-
-The script creates a hardened systemd unit and root-only environment file, verifies the local service first, and then validates and backs up the existing Cloudflare Tunnel configuration before inserting an ingress rule ahead of its final 404 rule. It restarts Cloudflare only when that configuration changed and restores the backup if the restart fails. If the hostname does not resolve, it also attempts to create the tunnel DNS route and prints the exact CNAME target when that requires a dashboard change. The service itself remains bound to localhost.
+The Minmus instance runs as a hardened systemd service with its environment in the root-only `/etc/signal-mcp.env` file. It remains bound to localhost behind the Cloudflare Tunnel; the one-time deployment script is intentionally not retained.
 
 ## Optional configuration
 

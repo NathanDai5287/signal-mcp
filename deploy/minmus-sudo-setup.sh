@@ -169,6 +169,14 @@ if ! grep -Eq "^[[:space:]]*-[[:space:]]*hostname:[[:space:]]*['\"]?${HOST_PATTE
   fi
 fi
 
+TUNNEL_ID=$(sed -n -E 's/^[[:space:]]*tunnel:[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?[[:space:]]*$/\1/p' "${CLOUDFLARED_CONFIG}" | head -1)
+if [[ -n "${TUNNEL_ID}" ]] && ! getent ahosts "${HOSTNAME}" >/dev/null 2>&1; then
+  if ! cloudflared tunnel route dns "${TUNNEL_ID}" "${HOSTNAME}"; then
+    echo "Cloudflare DNS was not created automatically." >&2
+    echo "Create a proxied CNAME for ${HOSTNAME} pointing to ${TUNNEL_ID}.cfargotunnel.com." >&2
+  fi
+fi
+
 echo "Signal MCP is running locally and Cloudflare ingress is configured for https://${HOSTNAME}/mcp"
 if [[ "${AUTH_MODE}" == static ]]; then
   echo "Bearer token (store it now; it is also root-only in ${ENV_FILE}):"

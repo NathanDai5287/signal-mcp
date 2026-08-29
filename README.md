@@ -77,7 +77,7 @@ sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com static
 sudo bash deploy/minmus-sudo-setup.sh signal-mcp.example.com oidc
 ```
 
-The script creates a hardened systemd unit and root-only environment file, verifies the local service first, and then validates and backs up the existing Cloudflare Tunnel configuration before inserting an ingress rule ahead of its final 404 rule. It restarts Cloudflare only when that configuration changed and restores the backup if the restart fails. The service itself remains bound to localhost.
+The script creates a hardened systemd unit and root-only environment file, verifies the local service first, and then validates and backs up the existing Cloudflare Tunnel configuration before inserting an ingress rule ahead of its final 404 rule. It restarts Cloudflare only when that configuration changed and restores the backup if the restart fails. If the hostname does not resolve, it also attempts to create the tunnel DNS route and prints the exact CNAME target when that requires a dashboard change. The service itself remains bound to localhost.
 
 ## Optional configuration
 

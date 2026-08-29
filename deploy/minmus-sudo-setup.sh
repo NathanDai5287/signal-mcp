@@ -141,6 +141,14 @@ if [[ "${HEALTHY}" -ne 1 ]]; then
   exit 1
 fi
 
+TUNNEL_ID=$(sed -n -E 's/^[[:space:]]*tunnel:[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?[[:space:]]*$/\1/p' "${CLOUDFLARED_CONFIG}" | head -1)
+if [[ -n "${TUNNEL_ID}" ]] && ! getent ahosts "${HOSTNAME}" >/dev/null 2>&1; then
+  if ! cloudflared tunnel route dns "${TUNNEL_ID}" "${HOSTNAME}"; then
+    echo "Cloudflare DNS was not created automatically." >&2
+    echo "Create a proxied CNAME for ${HOSTNAME} pointing to ${TUNNEL_ID}.cfargotunnel.com." >&2
+  fi
+fi
+
 HOST_PATTERN=${HOSTNAME//./\\.}
 if ! grep -Eq "^[[:space:]]*-[[:space:]]*hostname:[[:space:]]*['\"]?${HOST_PATTERN}['\"]?[[:space:]]*(#.*)?$" "${CLOUDFLARED_CONFIG}"; then
   awk -v hostname="${HOSTNAME}" -v port="${PORT}" '
@@ -166,14 +174,6 @@ if ! grep -Eq "^[[:space:]]*-[[:space:]]*hostname:[[:space:]]*['\"]?${HOST_PATTE
     systemctl restart cloudflared.service || true
     echo "Cloudflare restart failed; restored ${BACKUP}." >&2
     exit 1
-  fi
-fi
-
-TUNNEL_ID=$(sed -n -E 's/^[[:space:]]*tunnel:[[:space:]]*["'\'']?([^"'\''[:space:]]+)["'\'']?[[:space:]]*$/\1/p' "${CLOUDFLARED_CONFIG}" | head -1)
-if [[ -n "${TUNNEL_ID}" ]] && ! getent ahosts "${HOSTNAME}" >/dev/null 2>&1; then
-  if ! cloudflared tunnel route dns "${TUNNEL_ID}" "${HOSTNAME}"; then
-    echo "Cloudflare DNS was not created automatically." >&2
-    echo "Create a proxied CNAME for ${HOSTNAME} pointing to ${TUNNEL_ID}.cfargotunnel.com." >&2
   fi
 fi
 

@@ -17,7 +17,7 @@ function fixture(): { reader: SignalDatabase; cleanup: () => void } {
   db.exec(`
     CREATE TABLE conversations (
       id TEXT PRIMARY KEY, name TEXT, profileFullName TEXT, profileName TEXT, e164 TEXT,
-      type TEXT, serviceId TEXT, groupId TEXT, members TEXT
+      type TEXT, serviceId TEXT, groupId TEXT, members TEXT, active_at INTEGER
     );
     CREATE TABLE messages (
       id TEXT PRIMARY KEY, conversationId TEXT, sent_at INTEGER, received_at INTEGER,
@@ -30,10 +30,10 @@ function fixture(): { reader: SignalDatabase; cleanup: () => void } {
   `);
   const insertConversation = db.prepare(`
     INSERT INTO conversations
-      (id, name, profileFullName, profileName, e164, type, serviceId, groupId, members)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  insertConversation.run(['conversation-1', 'Fixture chat', null, null, '+15555550100', 'private', 'sender-1', null, null]);
-  insertConversation.run(['sender-conversation', null, null, null, '+15555550101', 'private', 'sender-legacy', null, null]);
+      (id, name, profileFullName, profileName, e164, type, serviceId, groupId, members, active_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  insertConversation.run(['conversation-1', 'Fixture chat', null, null, '+15555550100', 'private', 'sender-1', null, null, 200]);
+  insertConversation.run(['sender-conversation', null, null, null, '+15555550101', 'private', 'sender-legacy', null, null, null]);
   const insertMessage = db.prepare(`
     INSERT INTO messages
       (id, conversationId, sent_at, received_at, type, sourceServiceId, body, hasAttachments, json)
@@ -119,6 +119,20 @@ test('SignalDatabase search treats LIKE metacharacters literally and does not ex
     assert.deepEqual(page.messages.map((message) => message.id), ['message-4']);
     const unnamed = reader.getConversation('sender-conversation');
     assert.equal(unnamed?.name, 'Unnamed conversation');
+  } finally {
+    reader.close();
+    cleanup();
+  }
+});
+
+test('SignalDatabase lists conversations in activity order and closes idempotently', () => {
+  const { reader, cleanup } = fixture();
+  try {
+    const conversations = reader.listConversations(undefined, 'direct', 10);
+    assert.deepEqual(conversations.map((item) => item.id), ['conversation-1', 'sender-conversation']);
+    assert.equal(conversations[0].lastActivityAt, 200);
+    reader.close();
+    reader.close();
   } finally {
     reader.close();
     cleanup();

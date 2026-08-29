@@ -17,6 +17,8 @@ export function dpapiUnprotect(ciphertext: Buffer): Buffer {
     throw new Error('Automatic Signal key recovery is currently supported only on Windows');
   }
   const script = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::OutputEncoding = [Text.Encoding]::ASCII',
     'Add-Type -AssemblyName System.Security',
     '$encoded = [Console]::In.ReadToEnd()',
     '$bytes = [Convert]::FromBase64String($encoded)',
@@ -30,7 +32,8 @@ export function dpapiUnprotect(ciphertext: Buffer): Buffer {
     input,
     timeout: 15_000,
     windowsHide: true,
-    maxBuffer: 16_384,
+    maxBuffer: 65_536,
+    stdio: ['pipe', 'pipe', 'ignore'],
   });
   input.fill(0);
   try {
@@ -40,17 +43,17 @@ export function dpapiUnprotect(ciphertext: Buffer): Buffer {
     return Buffer.from(child.stdout.toString('ascii').trim(), 'base64');
   } finally {
     child.stdout?.fill(0);
-    child.stderr?.fill(0);
   }
 }
 
 export function recoverSignalKey(configPath: string, localStatePath: string): string {
-  let config: { encryptedKey?: unknown };
+  let config: { key?: unknown; encryptedKey?: unknown };
   try {
-    config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { encryptedKey?: unknown };
+    config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { key?: unknown; encryptedKey?: unknown };
   } catch {
     throw new Error('Signal configuration could not be read');
   }
+  if (typeof config.key === 'string') return validateKey(config.key);
   if (typeof config.encryptedKey !== 'string') throw new Error('Signal config does not contain encryptedKey');
 
   let state: { os_crypt?: { encrypted_key?: unknown }; encrypted_key?: unknown };

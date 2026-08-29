@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clampLimit, loadConfig } from '../src/config.js';
+import { clampLimit, loadConfig, loadHttpConfig } from '../src/config.js';
 import { escapeLike } from '../src/signal-db.js';
 
 test('clampLimit applies defaults and hard maximums', () => {
@@ -32,4 +32,22 @@ test('environment caps cannot exceed absolute safety ceilings', () => {
   });
   assert.equal(config.maxMessages, 200);
   assert.equal(config.maxConversations, 100);
+});
+
+test('loadConfig uses the native Linux Signal location', () => {
+  const config = loadConfig({ HOME: '/home/test' }, 'linux');
+  assert.equal(config.databasePath, '/home/test/.config/Signal/sql/db.sqlite');
+  assert.equal(config.configPath, '/home/test/.config/Signal/config.json');
+});
+
+test('HTTP configuration requires authentication and a canonical MCP URL', () => {
+  assert.throws(() => loadHttpConfig({ SIGNAL_MCP_PUBLIC_URL: 'https://mcp.example.test/not-mcp' }), /end in \/mcp/);
+  assert.throws(() => loadHttpConfig({ SIGNAL_MCP_PUBLIC_URL: 'https://mcp.example.test/mcp' }), /at least 32/);
+  const config = loadHttpConfig({
+    SIGNAL_MCP_PUBLIC_URL: 'https://mcp.example.test/mcp',
+    SIGNAL_MCP_BEARER_TOKEN: 'x'.repeat(32),
+  });
+  assert.equal(config.authMode, 'static');
+  assert.equal(config.host, '127.0.0.1');
+  assert.deepEqual(config.requiredScopes, ['signal:read']);
 });

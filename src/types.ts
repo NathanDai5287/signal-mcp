@@ -1,7 +1,7 @@
 export type Conversation = {
   id: string;
   name: string;
-  type: string;
+  type: 'private' | 'group';
   approximateMemberCount: number | null;
   lastActivityAt: number | null;
 };

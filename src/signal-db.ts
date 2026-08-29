@@ -25,29 +25,58 @@ export function escapeLike(value: string): string {
 
 export class SignalDatabase implements SignalReader {
   readonly #db: Database;
+  #closed = false;
 
   constructor(config: SignalConfig) {
     if (!fs.existsSync(config.databasePath)) throw new Error('Signal database was not found; is Signal Desktop installed?');
-    const key = resolveSignalKey(config.explicitKey, config.configPath, config.localStatePath);
+    let key = resolveSignalKey(config.explicitKey, config.configPath, config.localStatePath);
     this.#db = new Database(config.databasePath, { cacheStatements: true });
     try {
-      this.#db.pragma(`key = "x'${key}'"`);
+      this.#db.exec(`PRAGMA key = "x'${key}'";`);
+      key = '';
       this.#db.pragma('cipher_compatibility = 4');
       this.#db.pragma('busy_timeout = 5000');
       this.#db.pragma('wal_autocheckpoint = 0');
       this.#db.pragma('trusted_schema = OFF');
       this.#db.pragma('query_only = ON');
-      this.#db.prepare('SELECT count(*) AS count FROM sqlite_master').get();
+      const tables = this.#db.prepare(`
+        SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name IN ('conversations', 'messages', 'message_attachments')`).all<Row>();
+      const tableNames = new Set(tables.map((row) => text(row.name)));
+      if (!['conversations', 'messages', 'message_attachments'].every((name) => tableNames.has(name))) {
+        throw new Error('Signal database schema is unsupported');
+      }
+      const requiredColumns: Record<string, string[]> = {
+        conversations: ['id', 'name', 'profileFullName', 'profileName', 'type', 'members', 'serviceId', 'active_at'],
+        messages: ['id', 'conversationId', 'sent_at', 'received_at', 'type', 'sourceServiceId', 'body', 'hasAttachments', 'json'],
+        message_attachments: [
+          'messageId', 'editHistoryIndex', 'attachmentType', 'orderInMessage', 'contentType',
+          'fileName', 'size', 'duration', 'isViewOnce', 'path',
+        ],
+      };
+      for (const [table, columns] of Object.entries(requiredColumns)) {
+        const available = new Set(
+          this.#db.prepare(`PRAGMA table_info(${table})`).all<Row>().map((row) => text(row.name)),
+        );
+        if (!columns.every((column) => available.has(column))) {
+          throw new Error('Signal database schema is unsupported');
+        }
+      }
       const queryOnly = this.#db.pragma('query_only', { simple: true });
       if (queryOnly !== 1) throw new Error('Could not enforce SQLite query-only mode');
     } catch (error) {
       this.#db.close();
+      this.#closed = true;
       throw error;
+    } finally {
+      key = '';
     }
   }
 
   close(): void {
+    if (this.#closed) return;
     this.#db.close();
+    this.#closed = true;
   }
 
   listConversations(query: string | undefined, kind: 'all' | 'direct' | 'group', limit: number): Conversation[] {
@@ -63,8 +92,7 @@ export class SignalDatabase implements SignalReader {
     const rows = this.#db.prepare(`
       SELECT c.id, COALESCE(NULLIF(c.name, ''), NULLIF(c.profileFullName, ''),
              NULLIF(c.profileName, ''), 'Unnamed conversation') AS displayName,
-             c.type, c.members,
-             (SELECT MAX(COALESCE(m.received_at, m.sent_at)) FROM messages m WHERE m.conversationId = c.id) AS lastActivityAt
+             c.type, c.members, c.active_at AS lastActivityAt
         FROM conversations c
        WHERE ${clauses.join(' AND ')}
        ORDER BY lastActivityAt DESC, displayName COLLATE NOCASE ASC, c.id ASC
@@ -76,8 +104,7 @@ export class SignalDatabase implements SignalReader {
     const row = this.#db.prepare(`
       SELECT c.id, COALESCE(NULLIF(c.name, ''), NULLIF(c.profileFullName, ''),
              NULLIF(c.profileName, ''), 'Unnamed conversation') AS displayName,
-             c.type, c.members,
-             (SELECT MAX(COALESCE(m.received_at, m.sent_at)) FROM messages m WHERE m.conversationId = c.id) AS lastActivityAt
+             c.type, c.members, c.active_at AS lastActivityAt
         FROM conversations c WHERE c.id = ? AND c.type IN ('private', 'group') LIMIT 1`).get<Row>([id]);
     return row ? this.#conversation(row) : null;
   }
@@ -151,7 +178,7 @@ export class SignalDatabase implements SignalReader {
     return {
       id: text(row.id) ?? '',
       name: truncate(text(row.displayName), 500) ?? 'Unnamed conversation',
-      type: text(row.type) ?? 'unknown',
+      type: text(row.type) === 'group' ? 'group' : 'private',
       approximateMemberCount: memberCount(text(row.members)),
       lastActivityAt: number(row.lastActivityAt),
     };

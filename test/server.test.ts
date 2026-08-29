@@ -18,7 +18,11 @@ const message: Message = {
 
 class FakeReader implements SignalReader {
   lastQuery: MessageQuery | undefined;
-  listConversations(): Conversation[] { return [conversation]; }
+  lastConversationLimit: number | undefined;
+  listConversations(_query?: string, _kind?: 'all' | 'direct' | 'group', limit?: number): Conversation[] {
+    this.lastConversationLimit = limit;
+    return [conversation];
+  }
   getConversation(id: string): Conversation | null { return id === conversation.id ? conversation : null; }
   getMessages(query: MessageQuery) { this.lastQuery = query; return { messages: [message], hasMore: false }; }
   getMessage(conversationId: string, messageId: string): Message | null {
@@ -27,7 +31,7 @@ class FakeReader implements SignalReader {
   close(): void {}
 }
 
-test('MCP tools list conversations and clamp retrieval limits', async () => {
+test('MCP tools advertise and enforce retrieval limits', async () => {
   const reader = new FakeReader();
   const server = createServer(reader, { maxMessages: 10, maxConversations: 5 });
   const client = new Client({ name: 'test-client', version: '1.0.0' });
@@ -41,10 +45,16 @@ test('MCP tools list conversations and clamp retrieval limits', async () => {
     'signal_search_messages',
     'signal_get_message',
   ]);
+  const getMessagesTool = listed.tools.find((tool) => tool.name === 'signal_get_messages');
+  const listConversationsTool = listed.tools.find((tool) => tool.name === 'signal_list_conversations');
+  assert.equal((getMessagesTool?.inputSchema.properties?.limit as { maximum?: number }).maximum, 10);
+  assert.equal((getMessagesTool?.inputSchema.properties?.limit as { default?: number }).default, 10);
+  assert.equal((listConversationsTool?.inputSchema.properties?.limit as { maximum?: number }).maximum, 5);
+  assert.equal((listConversationsTool?.inputSchema.properties?.limit as { default?: number }).default, 5);
 
   const response = await client.callTool({
     name: 'signal_get_messages',
-    arguments: { conversation_id: conversation.id, limit: 999 },
+    arguments: { conversation_id: conversation.id, limit: 10 },
   });
   assert.equal(response.isError, undefined);
   assert.equal(reader.lastQuery?.limit, 10);
@@ -56,7 +66,7 @@ test('MCP tools list conversations and clamp retrieval limits', async () => {
       conversation: {
         id: conversation.id,
         name: conversation.name,
-        type: conversation.type,
+        type: 'direct',
         lastActivityAt: conversation.lastActivityAt,
       },
       messages: [{
@@ -85,9 +95,21 @@ test('not-found and search responses use compact contextual fields', async () =>
     name: 'signal_get_messages', arguments: { conversation_id: 'missing' },
   });
   const missingContent = missing.content[0];
+  assert.equal(missing.isError, true);
   assert.equal(missingContent.type, 'text');
   if (missingContent.type === 'text') {
-    assert.deepEqual(JSON.parse(missingContent.text), { messages: [], hasMore: false });
+    assert.deepEqual(JSON.parse(missingContent.text), { error: 'Conversation not found' });
+  }
+
+  const missingSearch = await client.callTool({
+    name: 'signal_search_messages',
+    arguments: { query: 'hello', conversation_id: 'missing' },
+  });
+  assert.equal(missingSearch.isError, true);
+  const missingSearchContent = missingSearch.content[0];
+  assert.equal(missingSearchContent.type, 'text');
+  if (missingSearchContent.type === 'text') {
+    assert.deepEqual(JSON.parse(missingSearchContent.text), { error: 'Conversation not found' });
   }
 
   const globalSearch = await client.callTool({
@@ -157,6 +179,56 @@ test('pagination emits compact cursors and accepts legacy cursors', async () => 
   await server.close();
 });
 
+test('invalid cursors are rejected as invalid tool arguments', async () => {
+  const reader = new FakeReader();
+  const server = createServer(reader, { maxMessages: 10, maxConversations: 5 });
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const response = await client.callTool({
+    name: 'signal_get_messages',
+    arguments: { conversation_id: conversation.id, cursor: 'not-a-cursor' },
+  });
+  assert.equal(response.isError, true);
+  const content = response.content[0];
+  assert.equal(content.type, 'text');
+  if (content.type === 'text') assert.match(content.text, /invalid cursor/i);
+  assert.equal(reader.lastQuery, undefined);
+
+  await client.close();
+  await server.close();
+});
+
+test('conversation lists expose pagination and normalized types', async () => {
+  const reader = new FakeReader();
+  reader.listConversations = (_query, _kind, limit) => {
+    reader.lastConversationLimit = limit;
+    return Array.from({ length: 6 }, (_, index) => ({
+      ...conversation,
+      id: `conversation-${index}`,
+    }));
+  };
+  const server = createServer(reader, { maxMessages: 10, maxConversations: 5 });
+  const client = new Client({ name: 'test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const response = await client.callTool({ name: 'signal_list_conversations', arguments: {} });
+  const content = response.content[0];
+  assert.equal(content.type, 'text');
+  if (content.type === 'text') {
+    const parsed = JSON.parse(content.text);
+    assert.equal(parsed.conversations.length, 5);
+    assert.equal(parsed.conversations[0].type, 'direct');
+    assert.equal(parsed.hasMore, true);
+  }
+  assert.equal(reader.lastConversationLimit, 6);
+
+  await client.close();
+  await server.close();
+});
+
 test('single-message results omit null, empty, false, and internal metadata', async () => {
   const reader = new FakeReader();
   reader.getMessage = () => ({
@@ -206,9 +278,9 @@ test('single-message results omit null, empty, false, and internal metadata', as
   await server.close();
 });
 
-test('an oversized first message is never returned', async () => {
+test('wire-oversized first messages are skipped with a progress cursor', async () => {
   const reader = new FakeReader();
-  const huge = { ...message, body: 'x'.repeat(800_000) };
+  const huge = { ...message, body: '"'.repeat(400_000) };
   reader.getMessages = (query: MessageQuery) => {
     reader.lastQuery = query;
     return { messages: [huge], hasMore: false };
@@ -228,6 +300,9 @@ test('an oversized first message is never returned', async () => {
     assert.deepEqual(parsed.messages, []);
     assert.equal(parsed.sizeTruncated, true);
     assert.equal(parsed.hasMore, true);
+    assert.equal(typeof parsed.nextCursor, 'string');
+    const decoded = JSON.parse(Buffer.from(parsed.nextCursor, 'base64url').toString('utf8'));
+    assert.deepEqual(decoded, [huge.sentAt, huge.rowId]);
   }
 
   await client.close();

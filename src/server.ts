@@ -6,12 +6,25 @@ import type { Attachment, Conversation, Message, MessageCursor } from './types.j
 
 const id = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:+/=-]+$/, 'invalid Signal identifier');
 const timestamp = z.number().int().nonnegative();
-const cursorSchema = z.string().min(1).max(256);
+const cursorSchema = z.string().min(1).max(256).refine((value) => {
+  try {
+    decodeCursor(value);
+    return true;
+  } catch {
+    return false;
+  }
+}, 'invalid cursor');
 const MAX_TOOL_RESULT_BYTES = 750_000;
+
+function toolResultByteLength(serialized: string): number {
+  return Buffer.byteLength(JSON.stringify({
+    content: [{ type: 'text', text: serialized }],
+  }), 'utf8');
+}
 
 function result(value: unknown) {
   const serialized = JSON.stringify(value);
-  if (Buffer.byteLength(serialized, 'utf8') > MAX_TOOL_RESULT_BYTES) {
+  if (toolResultByteLength(serialized) > MAX_TOOL_RESULT_BYTES) {
     return {
       content: [{ type: 'text' as const, text: JSON.stringify({ error: 'Result exceeded the server response limit' }) }],
       isError: true,
@@ -29,11 +42,18 @@ function failure() {
   };
 }
 
+function conversationNotFound() {
+  return {
+    content: [{ type: 'text' as const, text: JSON.stringify({ error: 'Conversation not found' }) }],
+    isError: true,
+  };
+}
+
 function compactConversation(conversation: Conversation) {
   return {
     id: conversation.id,
     name: conversation.name,
-    type: conversation.type,
+    type: conversation.type === 'private' ? 'direct' : conversation.type,
     approximateMemberCount: conversation.approximateMemberCount ?? undefined,
     lastActivityAt: conversation.lastActivityAt ?? undefined,
   };
@@ -102,11 +122,14 @@ function boundedMessages(
   direction: 'older' | 'newer',
   envelope: Record<string, unknown>,
   includeConversationId: boolean,
-): { messages: Message[]; sizeTruncated: boolean } {
-  const kept: Message[] = [];
+): { messages: Message[]; sizeTruncated: boolean; cursorBoundary?: Message } {
   const ordered = direction === 'older' ? [...messages].reverse() : messages;
-  for (const message of ordered) {
-    const candidate = direction === 'older' ? [message, ...kept] : [...kept, message];
+  const candidateFor = (count: number): Message[] => {
+    const candidate = ordered.slice(0, count);
+    return direction === 'older' ? candidate.reverse() : candidate;
+  };
+  const fits = (count: number): boolean => {
+    const candidate = candidateFor(count);
     const boundary = direction === 'older' ? candidate[0] : candidate.at(-1);
     const payload = {
       ...envelope,
@@ -115,11 +138,22 @@ function boundedMessages(
       sizeTruncated: true,
       nextCursor: boundary ? encodeCursor(boundary) : undefined,
     };
-    if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_TOOL_RESULT_BYTES) break;
-    if (direction === 'older') kept.unshift(message);
-    else kept.push(message);
+    return toolResultByteLength(JSON.stringify(payload)) <= MAX_TOOL_RESULT_BYTES;
+  };
+
+  let low = 0;
+  let high = ordered.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle - 1;
   }
-  return { messages: kept, sizeTruncated: kept.length < messages.length };
+  const kept = candidateFor(low);
+  const sizeTruncated = kept.length < messages.length;
+  const cursorBoundary = kept.length
+    ? (direction === 'older' ? kept[0] : kept.at(-1))
+    : ordered[0];
+  return { messages: kept, sizeTruncated, cursorBoundary };
 }
 
 export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'maxMessages' | 'maxConversations'>): McpServer {
@@ -140,22 +174,28 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     'signal_list_conversations',
     {
       title: 'List Signal conversations',
-      description: 'List recent direct and group Signal conversations. Returns metadata, never message bodies.',
+      description: 'List recent direct and group Signal conversations. Returns metadata, never message bodies. If hasMore is true, raise limit up to its advertised maximum; rows beyond that configured cap are unavailable.',
       inputSchema: z.object({
         query: z.string().trim().min(1).max(200).optional().describe('Optional literal name substring'),
-        kind: z.enum(['all', 'direct', 'group']).default('all'),
-        limit: z.number().int().min(1).optional(),
+        kind: z.enum(['all', 'direct', 'group']).default('all').describe('Conversation kind; returned type uses direct or group'),
+        limit: z.number().int().min(1).max(config.maxConversations)
+          .default(Math.min(25, config.maxConversations))
+          .describe(`Maximum conversations to return (default ${Math.min(25, config.maxConversations)}, max ${config.maxConversations})`),
       }),
       annotations: readOnly,
     },
     async ({ query, kind, limit }) => {
       try {
+        const requestedLimit = clampLimit(limit, 25, config.maxConversations);
         const conversations = reader.listConversations(
           query,
           kind,
-          clampLimit(limit, 25, config.maxConversations),
+          requestedLimit + 1,
         );
-        return result({ conversations: conversations.map(compactConversation) });
+        return result({
+          conversations: conversations.slice(0, requestedLimit).map(compactConversation),
+          hasMore: conversations.length > requestedLimit,
+        });
       } catch {
         return failure();
       }
@@ -166,14 +206,16 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     'signal_get_messages',
     {
       title: 'Get Signal messages',
-      description: 'Get a bounded chronological page of recent messages from one exact Signal conversation.',
+      description: 'Get a bounded chronological page from one exact Signal conversation. Null, empty, and default fields are omitted; scoped messages omit conversationId. sizeTruncated and nextCursor appear only when more data exists.',
       inputSchema: z.object({
         conversation_id: id.describe('Exact ID returned by signal_list_conversations'),
         before: timestamp.optional().describe('Exclusive Unix timestamp in milliseconds'),
         after: timestamp.optional().describe('Exclusive Unix timestamp in milliseconds'),
         cursor: cursorSchema.optional().describe('Opaque cursor returned by the previous page'),
         direction: z.enum(['older', 'newer']).default('older'),
-        limit: z.number().int().min(1).optional(),
+        limit: z.number().int().min(1).max(config.maxMessages)
+          .default(Math.min(50, config.maxMessages))
+          .describe(`Maximum messages to return (default ${Math.min(50, config.maxMessages)}, max ${config.maxMessages})`),
       }).refine(({ before, after }) => before === undefined || after === undefined || after < before, {
         message: 'after must be less than before',
       }),
@@ -182,7 +224,7 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     async ({ conversation_id, before, after, cursor, direction, limit }) => {
       try {
         const conversation = reader.getConversation(conversation_id);
-        if (!conversation) return result({ messages: [], hasMore: false });
+        if (!conversation) return conversationNotFound();
         const page = reader.getMessages({
           conversationId: conversation_id,
           before,
@@ -193,15 +235,14 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
         });
         const compactedConversation = compactConversation(conversation);
         const envelope = { conversation: compactedConversation, hasMore: page.hasMore };
-        const { messages, sizeTruncated } = boundedMessages(page.messages, direction, envelope, false);
-        const boundary = direction === 'older' ? messages[0] : messages.at(-1);
+        const { messages, sizeTruncated, cursorBoundary } = boundedMessages(page.messages, direction, envelope, false);
         const hasMore = page.hasMore || sizeTruncated;
         return result({
           conversation: compactedConversation,
           messages: messages.map((message) => compactMessage(message, false)),
           hasMore,
           sizeTruncated: sizeTruncated || undefined,
-          nextCursor: hasMore && boundary ? encodeCursor(boundary) : undefined,
+          nextCursor: hasMore && cursorBoundary ? encodeCursor(cursorBoundary) : undefined,
         });
       } catch {
         return failure();
@@ -213,15 +254,17 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     'signal_search_messages',
     {
       title: 'Search Signal messages',
-      description: 'Search message bodies for a literal substring, optionally within one exact conversation or date range.',
+      description: 'Search message bodies for a literal substring, preferably within one exact conversation or date range. Null, empty, and default fields are omitted; scoped messages omit conversationId. sizeTruncated and nextCursor appear only when more data exists.',
       inputSchema: z.object({
         query: z.string().trim().min(1).max(500),
-        conversation_id: id.optional(),
-        before: timestamp.optional(),
-        after: timestamp.optional(),
+        conversation_id: id.optional().describe('Exact ID returned by signal_list_conversations; omit only for global search'),
+        before: timestamp.optional().describe('Exclusive Unix timestamp in milliseconds; must be greater than after'),
+        after: timestamp.optional().describe('Exclusive Unix timestamp in milliseconds; must be less than before'),
         cursor: cursorSchema.optional().describe('Opaque cursor returned by the previous page'),
         direction: z.enum(['older', 'newer']).default('older'),
-        limit: z.number().int().min(1).optional(),
+        limit: z.number().int().min(1).max(config.maxMessages)
+          .default(Math.min(50, config.maxMessages))
+          .describe(`Maximum messages to return (default ${Math.min(50, config.maxMessages)}, max ${config.maxMessages})`),
       }).refine(({ before, after }) => before === undefined || after === undefined || after < before, {
         message: 'after must be less than before',
       }),
@@ -230,7 +273,7 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     async ({ query, conversation_id, before, after, cursor, direction, limit }) => {
       try {
         if (conversation_id && !reader.getConversation(conversation_id)) {
-          return result({ messages: [], hasMore: false });
+          return conversationNotFound();
         }
         const page = reader.getMessages({
           conversationId: conversation_id,
@@ -243,19 +286,18 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
         });
         const includeConversationId = conversation_id === undefined;
         const envelope = { hasMore: page.hasMore };
-        const { messages, sizeTruncated } = boundedMessages(
+        const { messages, sizeTruncated, cursorBoundary } = boundedMessages(
           page.messages,
           direction,
           envelope,
           includeConversationId,
         );
-        const boundary = direction === 'older' ? messages[0] : messages.at(-1);
         const hasMore = page.hasMore || sizeTruncated;
         return result({
           messages: messages.map((message) => compactMessage(message, includeConversationId)),
           hasMore,
           sizeTruncated: sizeTruncated || undefined,
-          nextCursor: hasMore && boundary ? encodeCursor(boundary) : undefined,
+          nextCursor: hasMore && cursorBoundary ? encodeCursor(cursorBoundary) : undefined,
         });
       } catch {
         return failure();
@@ -267,7 +309,7 @@ export function createServer(reader: SignalReader, config: Pick<SignalConfig, 'm
     'signal_get_message',
     {
       title: 'Get one Signal message',
-      description: 'Retrieve one exact message, including quote and attachment metadata, from an exact conversation.',
+      description: 'Retrieve one exact message, including quote and attachment metadata, from an exact conversation. Null, empty, default, internal, and redundant conversation fields are omitted.',
       inputSchema: z.object({
         conversation_id: id,
         message_id: id,
